@@ -150,11 +150,6 @@ void GenRandomString(wchar_t* s, const int len)
 }
 void Usage()
 {
-	printf("NetworkServiceExploit.exe:\n");
-	printf("\t -c <command>\n");
-	printf("\t -i interactive mode\n");
-	printf("\t -l list unique tokens\n");
-	printf("\t -p <pid> specific pid to look for\n");
 	exit(1);
 }
 void handle_options(int argc, char* argv[])

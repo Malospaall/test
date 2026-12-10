@@ -1,35 +1,3 @@
-/*
-Software License Agreement (BSD License)
-
-Copyright (c) 2006, Luke Jennings (0xlukej@gmail.com)
-All rights reserved.
-
-Redistribution and use of this software in source and binary forms, with or without modification, are
-permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above
-  copyright notice, this list of conditions and the
-  following disclaimer.
-
-* Redistributions in binary form must reproduce the above
-  copyright notice, this list of conditions and the
-  following disclaimer in the documentation and/or other
-  materials provided with the distribution.
-
-* Neither the name of Luke Jennings nor the names of its
-  contributors may be used to endorse or promote products
-  derived from this software without specific prior
-  written permission of Luke Jennings.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
-WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
-ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
-TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
-ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-*/
 #define _CRT_SECURE_NO_DEPRECATE 1
 #include <stdio.h>
 #include <assert.h>
@@ -46,6 +14,8 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "token_info.h"
 #include "handle_arguments.h"
 #include <sddl.h>
+
+#define PIPE_TIMEOUT_MS 10000
 
 extern char* g_command;
 extern BOOL g_interactive;
@@ -169,107 +139,187 @@ void create_process(HANDLE token, char *command, BOOL console_mode, SECURITY_IMP
 	CloseHandle(primary_token);
 }
 //DWORD WINAPI PipeServer(LPVOID lpParam)
-int PipeServer(wchar_t * PipeName)
+int PipeServer(wchar_t* PipeName)
 {
-	//SEC sec;
-	HANDLE  hPipe;
-	BOOL    isConnected;
-	SECURITY_ATTRIBUTES     sa;
-	WCHAR   server[512];
-	char buffer[256];
-	DWORD dwRead = 0;
-	//LPWSTR PipeName = (LPWSTR)lpParam;
-	wsprintf(server, L"\\\\.\\pipe\\%s", PipeName);
+    HANDLE  hPipe;
+    BOOL    isConnected = FALSE;
+    SECURITY_ATTRIBUTES sa = { 0 };
+    PSECURITY_DESCRIPTOR pSD = NULL;
+    WCHAR   server[512];
+    char    buffer[256];
+    DWORD   dwRead = 0;
+    DWORD   waitResult;
 
-	//sec.BuildSecurityAttributes(&sa);
-	if (!InitializeSecurityDescriptor(&sa, SECURITY_DESCRIPTOR_REVISION))
-	{
-		printf("InitializeSecurityDescriptor() failed. Error: %d\n", GetLastError());
+    wsprintf(server, L"\\\\.\\pipe\\%s", PipeName);
 
-		return 0;
-	}
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:(A;OICI;GA;;;WD)", SDDL_REVISION_1, &pSD, NULL))
+    {
+        printf("ConvertStringSecurityDescriptorToSecurityDescriptor() failed. Error: %d\n", GetLastError());
+        return 0;
+    }
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = pSD;
+    sa.bInheritHandle = FALSE;
 
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptor(L"D:(A;OICI;GA;;;WD)", SDDL_REVISION_1, &((&sa)->lpSecurityDescriptor), NULL))
-	{
-		printf("ConvertStringSecurityDescriptorToSecurityDescriptor() failed. Error: %d\n", GetLastError());
+    // ВАЖНО: FILE_FLAG_OVERLAPPED — иначе таймаут невозможен
+    hPipe = CreateNamedPipeW(
+        server,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES,
+        sizeof(DWORD),
+        0,
+        NMPWAIT_USE_DEFAULT_WAIT,
+        &sa);
 
-		return 0;
-	}
+    LocalFree(pSD);
 
-	
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
 
-	hPipe = CreateNamedPipe(
-		server,
-		PIPE_ACCESS_DUPLEX,
-		PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-		PIPE_UNLIMITED_INSTANCES,
-		sizeof(DWORD),
-		0,
-		NMPWAIT_USE_DEFAULT_WAIT,
-		&sa);
+    OVERLAPPED ovConnect = { 0 };
+    ovConnect.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!ovConnect.hEvent) {
+        CloseHandle(hPipe);
+        return 0;
+    }
 
-	if (hPipe == INVALID_HANDLE_VALUE) {
+    isConnected = ConnectNamedPipe(hPipe, &ovConnect);
+    if (!isConnected) {
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_CONNECTED) {
+            isConnected = TRUE;
+        }
+        else if (err == ERROR_IO_PENDING) {
+            waitResult = WaitForSingleObject(ovConnect.hEvent, PIPE_TIMEOUT_MS);
+            if (waitResult == WAIT_OBJECT_0) {
+                DWORD dummy;
+                GetOverlappedResult(hPipe, &ovConnect, &dummy, FALSE);
+                isConnected = TRUE;
+            }
+            else if (waitResult == WAIT_TIMEOUT) {
+                CancelIoEx(hPipe, &ovConnect);
+                isConnected = FALSE;
+            }
+            else {
+                isConnected = FALSE;
+            }
+        }
+        else {
+            isConnected = FALSE;
+        }
+    }
+    CloseHandle(ovConnect.hEvent);
 
-	
-		return 0;
-	}
+    if (!isConnected) {
+        CloseHandle(hPipe);
+        return 1;
+    }
 
-	isConnected = ConnectNamedPipe(hPipe, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
-	if (isConnected)
-	{
-		ReadFile(hPipe, buffer, sizeof(buffer) - 1, &dwRead, NULL);
-		if (!ImpersonateNamedPipeClient(hPipe)) {
-			return 0;
-		}
-		
-		if(g_ListMode)
-			list_unique_tokens(0);
-		else
-			execute_process_with_primary_token(g_command, g_interactive);
-		
-	}
-	else
-		
-		CloseHandle(hPipe);
-	return 1;
 
+    // --- ReadFile с таймаутом ---
+    OVERLAPPED ovRead = { 0 };
+    ovRead.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!ovRead.hEvent) {
+        printf("CreateEvent failed. Error: %d\n", GetLastError());
+        DisconnectNamedPipe(hPipe);
+        CloseHandle(hPipe);
+        return 0;
+    }
+
+    BOOL readOk = ReadFile(hPipe, buffer, sizeof(buffer) - 1, &dwRead, &ovRead);
+    if (!readOk) {
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            waitResult = WaitForSingleObject(ovRead.hEvent, PIPE_TIMEOUT_MS);
+            if (waitResult == WAIT_OBJECT_0) {
+                if (GetOverlappedResult(hPipe, &ovRead, &dwRead, FALSE))
+                    readOk = TRUE;
+                else
+                    printf("GetOverlappedResult(read) failed. Error: %d\n", GetLastError());
+            }
+            else if (waitResult == WAIT_TIMEOUT) {
+                CancelIoEx(hPipe, &ovRead);
+                printf("[!] Read timeout\n");
+                readOk = FALSE;
+            }
+            else {
+                printf("WaitForSingleObject(read) failed. Error: %d\n", GetLastError());
+                readOk = FALSE;
+            }
+        }
+        else {
+            printf("ReadFile failed. Error: %d\n", err);
+            readOk = FALSE;
+        }
+    }
+    CloseHandle(ovRead.hEvent);
+
+    if (!readOk) {
+        DisconnectNamedPipe(hPipe);
+        CloseHandle(hPipe);
+        return 0;
+    }
+
+    buffer[dwRead] = '\0';
+
+    if (!ImpersonateNamedPipeClient(hPipe)) {
+        DisconnectNamedPipe(hPipe);
+        CloseHandle(hPipe);
+        return 0;
+    }
+
+    if (g_ListMode)
+        list_unique_tokens(0);
+    else {
+        execute_process_with_primary_token(g_command, g_interactive);
+    }
+
+    RevertToSelf();
+    DisconnectNamedPipe(hPipe);
+    CloseHandle(hPipe);
+    return 1;
 }
 DWORD WINAPI PipeClient(LPVOID lpParam)
 {
-DWORD cbWritten = 0;
-LPWSTR PipeName = (LPWSTR)lpParam;
-wchar_t server[512];
-HANDLE hPipe;
-wsprintf(server, L"\\\\127.0.0.1\\pipe\\%s", PipeName);
+    DWORD cbWritten = 0;
+    LPWSTR PipeName = (LPWSTR)lpParam;
+    wchar_t server[512];
+    HANDLE hPipe;
+    wsprintf(server, L"\\\\127.0.0.1\\pipe\\%s", PipeName);
 
-while(1)
-{
-     hPipe = CreateFile(
-	server,   // pipe name 
-	GENERIC_READ |  // read and write access 
-	GENERIC_WRITE,
-	0,              // no sharing 
-	NULL,           // default security attributes
-	OPEN_EXISTING,  // opens existing pipe 
-	0,              // default attributes 
-	NULL);          // no template file 
-if (hPipe != NULL)
-	break;
-Sleep(100);
-}
-WriteFile(
-	hPipe,                  // pipe handle 
-	L"A",             // message 
-	1,              // message length 
-	&cbWritten,             // bytes written 
-	NULL);
-CloseHandle(hPipe);
+    while (1) {
+        hPipe = CreateFileW(server, GENERIC_READ | GENERIC_WRITE,
+            0, NULL, OPEN_EXISTING, 0, NULL);
+        if (hPipe != INVALID_HANDLE_VALUE)
+            break;
+        if (GetLastError() != ERROR_PIPE_BUSY) {
+            Sleep(100);
+            continue;
+        }
+        WaitNamedPipeW(server, 5000);
+    }
+
+    WriteFile(hPipe, "A", 1, &cbWritten, NULL);
+    CloseHandle(hPipe);
+    return 0;
 }
 void CreatePipeServer(wchar_t* pipename)
 {
-	HANDLE hThread1 = NULL;
-	
-	DWORD dwThreadId1 = 0;
-	hThread1 = CreateThread(NULL, 0, PipeClient, pipename, 0, &dwThreadId1);
-	PipeServer(pipename);
+    HANDLE hThread1 = NULL;
+    DWORD dwThreadId1 = 0;
+
+    hThread1 = CreateThread(NULL, 0, PipeClient, pipename, 0, &dwThreadId1);
+    if (!hThread1) {
+        printf("CreateThread failed. Error: %d\n", GetLastError());
+        return;
+    }
+
+    PipeServer(pipename);
+
+    // Дождаться клиентского потока (опционально)
+    WaitForSingleObject(hThread1, INFINITE);
+    CloseHandle(hThread1);
 }
