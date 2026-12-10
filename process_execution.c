@@ -32,7 +32,6 @@ void execute_process_with_primary_token(char *command, BOOL console_mode)
 	TOKEN_PRIVS token_privs;
 
 	// Enumerate tokens
-
 	token_list = get_token_list(&num_tokens, &token_privs);
 	if (!token_list)
 	{
